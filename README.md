@@ -427,7 +427,3 @@ Potential extensions include:
 - Human evaluation integration
 
 ---
-
-## License
-
-This project is released under the **MIT License**.
