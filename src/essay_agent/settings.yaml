@@ -1,4 +1,32 @@
-﻿default:
+default:
   app:
     name: "essay-agent"
     version: "0.1.0"
+  llm:
+    primary_model: "google_genai:gemini-4-hydrogen"
+    backup_models:
+      - "google_genai:gemini-3.5-flash-lite"
+      - "google_genai:gemini-3.6-flash"
+    temperature: 0
+    max_retries: 1
+    timeout: 25
+    ollama_timeout: 180
+    ollama_num_ctx: 8192
+    ollama_reasoning_effort: "none"
+    nvidia_timeout: 180
+    nvidia_max_retries: 3
+    nvidia_reasoning_effort: "low"
+    nvidia_min_interval_seconds: 1.6
+  graph:
+    recursion_limit: 16
+  evaluation:
+    intent_threshold: 3
+  news:
+    lang: "en"
+    region: "IN"
+    period: "7d"
+    max_results: 6
+  documents:
+    allowed_dir: "pdfs"
+    chunk_char_limit: 60000
+    ollama_chunk_char_limit: 16000

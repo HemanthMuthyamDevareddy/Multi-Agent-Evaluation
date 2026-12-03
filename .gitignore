@@ -1,5 +1,6 @@
-﻿# === Secrets & Credentials ===
+# === Secrets & Credentials ===
 .env
+.secrets.yaml
 *.crt
 *.pem
 *.key
@@ -21,8 +22,10 @@ build/
 
 # === Testing ===
 .pytest_cache/
+.ruff_cache/
 htmlcov/
 .coverage
+*.log
 
 # === OS Junk ===
 .DS_Store

@@ -1,18 +1,23 @@
-from src.essay_agent.llm.llm_proxy import setup_llm
+import logging
+from typing import Any
 
-critic_llm = setup_llm()
+from essay_agent.llm.llm_proxy import extract_text_content, setup_llm
 
-def critic_review(content: str) -> str:
-    print("\n Review tool called\n\n")
-    """
-    Critic reviews the content and provides feedback if improvements are needed.
-    If the content is good, reply 'Looks good.'
-    content could be of keywords from a document or news articles 
-    """
+logger = logging.getLogger(__name__)
+
+
+def critic_review(content: str, llm: Any = None) -> str:
+    """Review content and provide specific, constructive feedback on accuracy, completeness, and clarity."""
+    if not content or not content.strip():
+        return "Error: No content provided for review."
+
+    logger.info("Review tool called")
+    client = llm if llm is not None else setup_llm()
     prompt = (
-        "You are a critic. Review the following content. "
-        "If it can be improved, provide constructive feedback. "
-        "If it is good, reply 'Looks good.'\n\ncontent:\n" + content
+        "You are a thorough, constructive critic. Review the content below for relevance, "
+        "completeness, factual coherence, clarity, and organization. "
+        "Highlight both strengths and concrete, specific improvements.\n\n"
+        f"Content:\n{content}"
     )
-    response = critic_llm.invoke([{"role": "user", "content": prompt}])
-    return response.content
+    response = client.invoke([{"role": "user", "content": prompt}])
+    return extract_text_content(response)

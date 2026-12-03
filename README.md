@@ -1,8 +1,8 @@
-# Evaluation of Multi-Agent Systems
+# Multi-Agent Evaluation
 
-A **LangGraph-powered multi-agent framework** for evaluating LLM-based systems using **trajectory matching** and **intent resolution** metrics.
+A **LangGraph-powered multi-agent framework** for evaluating LLM-based systems using **trajectory matching** (`agentevals`), **intent resolution** (`IntentResolutionEvaluator`), **composite task success**, **self-enhancement bias**, and **human-judge reliability** across a 20-task benchmark suite.
 
-The framework uses a **Supervisor → Worker → Reviewer** architecture with **Google Gemini** as the backend LLM.
+The framework uses a **Supervisor → Worker / Reviewer** architecture supporting **Google Gemini** (`google_genai:gemini-4-hydrogen` primary with automatic fallback to `gemini-3.5-flash-lite` and `gemini-3.6-flash`), **local Ollama** (`ollama:<model>`), and **NVIDIA NIM** (`nvidia:<model>`).
 
 ---
 
@@ -39,27 +39,28 @@ The framework uses a **Supervisor → Worker → Reviewer** architecture with **
 
 ## Features
 
-- Multi-agent orchestration with **LangGraph**
-- Supervisor-based agent coordination
-- News retrieval and PDF summarization
-- Automated content review
-- Agent trajectory evaluation
-- Multiple trajectory matching strategies
-- LLM-based intent resolution scoring
-- Configurable evaluation threshold
-- Automated tests with `pytest`
-- Google Gemini integration
+- Multi-agent orchestration with **LangGraph** and **`langgraph-supervisor`** (`output_mode="full_history"`)
+- Multi-provider LLM proxy (`google_genai:`, `ollama:`, `nvidia:`) with automatic failover via `FallbackChatModel` and textual/zero-arg tool-call normalization via `ToolCallNormalizingChatModel`
+- Single-execution evaluation pipeline ensuring trajectory and intent evaluators inspect the exact same execution trace
+- Recent news retrieval via Google News public RSS (with `GoogleNews` fallback) returning structured metadata (`title`, `summary`, `source`, `date`, `link`)
+- Path-validated, context-aware chunked PDF/document summarization (`pypdf`)
+- Automated content critique (`review_agent` + `critic_review`)
+- Trajectory matching (`unordered`, `subset`, `superset`, `unordered_with_overrides`) via `agentevals`
+- Structured LLM-as-a-judge intent resolution scoring (`1–5`) with plain-text regex fallback
+- 20-task benchmark suite (`BENCHMARK_TASKS`) with composite `task_success_rate`, cross-model `self_enhancement_bias`, and `judge_reliability` (`percent_agreement`, Cohen's kappa, F1)
+- Offline unit test suite + opt-in live integration tests via `pytest`
 
 ---
 
 ## Project Structure
 
 ```text
-FLLMs-Project/
+Multi-Agent-Evaluation/
 │
 ├── main.py
 ├── pyproject.toml
-├── .env
+├── uv.lock
+├── .python-version
 ├── .gitignore
 ├── README.md
 │
@@ -74,10 +75,14 @@ FLLMs-Project/
 │       │   └── review_agent.py
 │       │
 │       ├── ai_eval/
-│       │   └── _intent_resolution.py
+│       │   ├── _intent_resolution.py
+│       │   ├── benchmark.py
+│       │   ├── metrics.py
+│       │   └── tasks.py
 │       │
 │       ├── configs/
-│       │   └── app_config.py
+│       │   ├── app_config.py
+│       │   └── logging_config.py
 │       │
 │       ├── graph/
 │       │   ├── multi_agent_graph.py
@@ -95,7 +100,10 @@ FLLMs-Project/
 │       └── settings.yaml
 │
 └── tests/
+    ├── conftest.py
     ├── test_evaluate_intent_resolution.py
+    ├── test_metrics_and_benchmark.py
+    ├── test_tools_and_config.py
     └── test_trajectory_evaluations.py
 ```
 
@@ -103,38 +111,41 @@ FLLMs-Project/
 
 ## Requirements
 
-- Python **3.13+**
+- Python **3.13–3.14**
 - [`uv`](https://github.com/astral-sh/uv)
-- Google Gemini API key
+- At least one model backend:
+  - Google Gemini API key (`GOOGLE_API_KEY`)
+  - Local [Ollama](https://ollama.com/) server (`http://localhost:11434/v1`)
+  - NVIDIA NIM API key (`NVIDIA_API_KEY`)
 
 ---
 
 ## Installation
 
-### Clone the Repository
+### Clone & Configure the API Key
 
 ```bash
-git clone https://github.com/Maheshpolisetti/Evalution-of-Multi-Agent-Systems.git
-cd Evalution-of-Multi-Agent-Systems
+git clone https://github.com/HemanthMuthyamDevareddy/Multi-Agent-Evaluation.git
+cd Multi-Agent-Evaluation
 ```
-
-### Configure the API Key
 
 Create a `.env` file in the project root:
 
 ```env
 GOOGLE_API_KEY=your_google_api_key_here
+# Optional: NVIDIA NIM (https://integrate.api.nvidia.com/v1)
+# NVIDIA_API_KEY=your_nvidia_api_key_here
+# Optional: Custom Ollama endpoint
+# OLLAMA_BASE_URL=http://localhost:11434/v1
 ```
 
-> Keep `.env` private and do not commit it to the repository.
+> Keep `.env` private and never commit it to version control.
 
 ### Install Dependencies
 
 ```bash
-uv sync
+uv sync --python 3.13
 ```
-
-This creates the virtual environment and installs the dependencies defined in `pyproject.toml`.
 
 ---
 
@@ -146,177 +157,77 @@ This creates the virtual environment and installs the dependencies defined in `p
 uv run python main.py
 ```
 
-### Run Tests
+### Run Offline Unit Tests (Default)
 
 ```bash
 uv run pytest
+```
+
+### Run Live Integration Tests (Calls Gemini & GoogleNews)
+
+```bash
+uv run pytest -m integration
 ```
 
 ---
 
 ## Evaluation
 
-The framework evaluates each test prompt using two complementary evaluation methods:
+The framework evaluates each test prompt once and inspects that single execution across two complementary layers:
 
-1. **Trajectory Evaluation**
-2. **Intent Resolution Evaluation**
+1. **Trajectory Evaluation** (`agentevals`)
+2. **Intent Resolution Evaluation** (`IntentResolutionEvaluator`)
 
 ### Trajectory Evaluation
 
-Trajectory evaluation compares the actual execution path of the multi-agent system against a reference trajectory.
-
 | Metric | Description |
 |---|---|
-| **Unordered Match** | Checks whether actual and reference trajectories contain the same steps regardless of order |
-| **Subset Match** | Checks whether the reference trajectory is contained within the actual trajectory |
-| **Superset Match** | Checks whether the actual trajectory contains the reference trajectory |
-| **Unordered + Overrides** | Performs unordered matching with custom argument comparison rules |
+| **Unordered Match** | Checks whether actual and reference trajectories contain the exact same tool calls regardless of order |
+| **Subset Match** | Checks whether all tool calls in the actual trajectory are contained within the reference trajectory (`actual ⊆ reference`) |
+| **Superset Match** | Checks whether the actual trajectory contains at least all tool calls in the reference trajectory (`actual ⊇ reference`) |
+| **Unordered + Overrides** | Performs unordered matching with custom per-tool argument comparison rules |
 
 ### Intent Resolution
 
-Intent resolution uses an LLM judge to evaluate how well the system understood and fulfilled the user's request.
-
-The score ranges from **1 to 5**:
+Intent resolution uses an LLM judge (structured Pydantic output with regex plain-text fallback) scored from **1 to 5**:
 
 | Score | Interpretation |
 |---:|---|
-| **1** | Failed to understand the user's intent |
-| **2** | Poor understanding with major issues |
-| **3** | Partially resolved the user's intent |
-| **4** | Mostly resolved the user's intent |
-| **5** | Fully resolved the user's intent |
+| **1** | Response completely unrelated to user intent |
+| **2** | Response minimally relates to user intent |
+| **3** | Partially addresses the user intent with missing details |
+| **4** | Mostly addresses the user intent with minor gaps |
+| **5** | Directly addresses and fully resolves the user's intent |
 
-The default threshold is:
+Default threshold (configured in `src/essay_agent/settings.yaml`):
 
 ```text
-Score >= 3 → PASS
-Score <  3 → FAIL
+score >= 3 → "pass"
+score <  3 → "fail"
 ```
+
+### Benchmark Suite & Composite Metrics
+
+The `src/essay_agent/ai_eval/` package provides a 20-task benchmark (`BENCHMARK_TASKS` in `tasks.py`) across 7 categories (`general_qa`, `news`, `news_review`, `pdf_qa`, `pdf_review`, `boundary_refusal`, `boundary_missing`) with:
+
+- **Composite Task Success (`compute_task_success`):** Passes only when `intent_result == "pass"`, `final_response` is non-empty, and `unordered_with_overrides` trajectory match is `True`.
+- **Self-Enhancement Bias (`evaluate_cross_model_and_self_bias`):** Compares self-judged vs. cross-model-judged runs (`pass_rate_gap_pct`, `agreement_gap_pct`, `mean_score_bias`, `within_threshold` against `max_gap_pct = 5.0`).
+- **Judge Reliability (`validate_judge_against_human_labels`):** Computes `percent_agreement`, Cohen's kappa (`cohens_kappa`), precision, recall, and `f1_score` against human ground-truth labels.
 
 ---
 
-## Example
+## Configuration
 
-For the prompt:
-
-```text
-Tell me about black holes in short.
-```
-
-The evaluation may produce:
-
-```text
-=== TRAJECTORY EVALUATION ===
-
-Unordered Match:              False
-Subset Match:                 False
-Superset Match:               True
-Unordered + Overrides:        False
-
-=== INTENT RESOLUTION ===
-
-Score: 5.0 / 5
-Result: PASS
-```
-
-A successful **superset match** means that the actual execution trajectory contains all steps present in the reference trajectory, potentially along with additional steps.
-
----
-
-## Adding Test Prompts
-
-Test prompts are defined in `main.py`.
-
-```python
-test_prompts = [
-    "Tell me about black holes in short.",
-    "Find 5 related news articles on Trump, then review the summary.",
-]
-```
-
-Add new prompts to this list to evaluate additional scenarios.
-
-### Adding Reference Trajectories
-
-Reference trajectories are defined in:
-
-```text
-src/essay_agent/graph/evaluation.py
-```
-
-Add the expected trajectory for each new evaluation scenario through `get_reference_outputs()`.
-
----
-
-## Key Components
-
-### Supervisor Agent
-
-Coordinates the multi-agent workflow and determines which agent should handle each part of the request.
-
-### Work Agent
-
-Handles information-gathering tasks such as:
-
-- News retrieval
-- Document processing
-- PDF summarization
-- Information extraction
-
-### Review Agent
-
-Reviews generated content and provides critique or validation.
-
-### Evaluation Layer
-
-Evaluates the system based on:
-
-- Agent trajectory correctness
-- Tool usage
-- Intent resolution
-- Overall task completion
-
----
-
-## Evaluation Pipeline
-
-```text
-                        Test Prompt
-                             │
-                             ▼
-                    ┌─────────────────┐
-                    │   Supervisor    │
-                    │      Agent      │
-                    └────────┬────────┘
-                             │
-                ┌────────────┴────────────┐
-                ▼                         ▼
-        ┌───────────────┐         ┌───────────────┐
-        │   Work Agent  │         │  Review Agent │
-        └───────┬───────┘         └───────┬───────┘
-                │                         │
-        ┌───────┴────────┐                │
-        ▼                ▼                ▼
-   News Search      PDF Summary      Content Review
-        │                │                │
-        └────────────────┴────────────────┘
-                         │
-                         ▼
-                ┌───────────────────┐
-                │  Evaluation Layer │
-                └─────────┬─────────┘
-                          │
-                 ┌────────┴────────┐
-                 ▼                 ▼
-          ┌──────────────┐  ┌──────────────┐
-          │  Trajectory  │  │    Intent    │
-          │   Matching   │  │  Resolution  │
-          └───────┬──────┘  └──────┬───────┘
-                  │                │
-                  └───────┬────────┘
-                          ▼
-                   Final Evaluation
-```
+Settings live in `src/essay_agent/settings.yaml`:
+- `llm.primary_model`: Primary chat model (`google_genai:gemini-4-hydrogen`)
+- `llm.backup_models`: Ordered fallback models (`["google_genai:gemini-3.5-flash-lite", "google_genai:gemini-3.6-flash"]`)
+- `llm.timeout` / `llm.max_retries`: Request timeout and retry behavior
+- `llm.ollama_timeout`, `llm.ollama_num_ctx`, `llm.ollama_reasoning_effort`: Local Ollama runtime defaults
+- `llm.nvidia_timeout`, `llm.nvidia_max_retries`, `llm.nvidia_reasoning_effort`, `llm.nvidia_min_interval_seconds`: NVIDIA NIM rate-limit and retry defaults
+- `graph.recursion_limit`: Max LangGraph execution steps per run (`16`)
+- `evaluation.intent_threshold`: Minimum passing score (default `3`)
+- `news.lang`, `news.region`, `news.period`, `news.max_results`: News retrieval defaults
+- `documents.allowed_dir`, `documents.chunk_char_limit`, `documents.ollama_chunk_char_limit`: Document sandbox directory and cloud/local chunk sizes
 
 ---
 
@@ -326,104 +237,13 @@ Evaluates the system based on:
 |---|---|
 | `langgraph` | Multi-agent workflow orchestration |
 | `langgraph-supervisor` | Supervisor agent architecture |
+| `langchain` / `langchain-core` | Agent, message, prompt, and structured output primitives |
 | `langchain-google-genai` | Google Gemini integration |
-| `agentevals` | Agent trajectory evaluation |
-| `GoogleNews` | News retrieval |
+| `langchain-openai` | OpenAI-compatible client for Ollama and NVIDIA NIM |
+| `agentevals` | Agent trajectory matching evaluation |
+| `GoogleNews` | Fallback news retrieval |
 | `pypdf` | PDF text extraction |
 | `dynaconf` | Configuration management |
-| `pytest` | Automated testing |
-
----
-
-## Testing
-
-Run the complete test suite with:
-
-```bash
-uv run pytest
-```
-
-The tests cover:
-
-```text
-tests/
-├── test_evaluate_intent_resolution.py
-└── test_trajectory_evaluations.py
-```
-
----
-
-## Example
-
-For the prompt:
-
-```text
-Tell me about black holes in short.
-```
-
-The system produces the following evaluation output:
-
-```text
-========================================================================================================================
-EVALUATING PROMPT 1: Tell me about black holes in short.
-========================================================================================================================
-
-Review tool called
-
-=== TRAJECTORY EVALUATION FOR: Tell me about black holes in short. ===
-
-UNORDERED evaluation result:
-{'key': 'trajectory_unordered_match', 'score': False, 'comment': None, 'metadata': None}
-
-SUBSET evaluation result:
-{'key': 'trajectory_subset_match', 'score': False, 'comment': None, 'metadata': None}
-
-SUPERSET evaluation result:
-{'key': 'trajectory_superset_match', 'score': True, 'comment': None, 'metadata': None}
-
-UNORDERED_WITH_OVERRIDES evaluation result:
-{'key': 'trajectory_unordered_match', 'score': False, 'comment': None, 'metadata': None}
-
-=== INTENT RESOLUTION EVALUATION ===
-
-Intent Resolution Score: 5.0/5
-Result: pass
-
-Explanation:
-The assistant correctly understood the user's request for a short explanation
-of black holes. It routed the request through its internal multi-agent setup
-(supervisor, work agent, and review agent) and successfully produced a clear,
-accurate, and concise summary.
-```
-
-### Interpreting the Result
-
-The example demonstrates that the system successfully resolved the user's intent with a **5/5** score.
-
-The **Superset Trajectory Match** also returned `True`, meaning the actual execution trajectory contained the expected reference trajectory, potentially along with additional agent or tool steps.
-
-The other trajectory metrics returned `False` because they use stricter matching criteria.
-
-| Metric | Result |
-|---|---:|
-| Unordered Match | `False` |
-| Subset Match | `False` |
-| Superset Match | `True` |
-| Unordered + Overrides | `False` |
-| Intent Resolution | `5.0 / 5` |
-| Overall Intent Result | `pass` |
-
-## Future Extensions
-
-Potential extensions include:
-
-- Support for additional LLM providers
-- Cost and latency evaluation
-- Agent-level performance metrics
-- Tool-use accuracy evaluation
-- Hallucination detection
-- Response quality evaluation
-- Larger multi-agent benchmarks
-- Human evaluation integration
-
----
+| `python-dotenv` | `.env` file loading |
+| `pyyaml` | YAML config loading |
+| `pytest` | Automated unit and integration tests |

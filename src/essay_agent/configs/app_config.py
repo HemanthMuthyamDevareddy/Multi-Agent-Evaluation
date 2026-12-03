@@ -1,27 +1,25 @@
-import os
+from pathlib import Path
 
-# Automatically load .env from the project root directory
-try:
-    config_dir = os.path.dirname(os.path.abspath(__file__))
-    project_root = os.path.abspath(os.path.join(config_dir, "..", "..", ".."))
-    env_path = os.path.join(project_root, ".env")
-    if os.path.exists(env_path):
-        with open(env_path, "r", encoding="utf-8-sig") as f:
-            for line in f:
-                line = line.strip()
-                if line and not line.startswith("#") and "=" in line:
-                    key, val = line.split("=", 1)
-                    os.environ[key.strip()] = val.strip()
-except Exception:
-    pass
-
+from dotenv import load_dotenv
 from dynaconf import Dynaconf
 
-path = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+_CONFIG_DIR = Path(__file__).resolve().parent
+_PACKAGE_DIR = _CONFIG_DIR.parent
+PROJECT_ROOT = _PACKAGE_DIR.parent.parent
+
+# Load .env without overwriting variables already set in the environment.
+load_dotenv(PROJECT_ROOT / ".env", override=False)
+
+_settings_files = [str(_PACKAGE_DIR / "settings.yaml")]
+_secrets_file = _PACKAGE_DIR / ".secrets.yaml"
+if _secrets_file.exists():
+    _settings_files.append(str(_secrets_file))
+
 settings = Dynaconf(
-    load_dotenv=True,
+    load_dotenv=False,
     envvar_prefix="DYNACONF",
-    settings_files=[f'{path}/settings.yaml', f'{path}/.secrets.yaml'],
+    settings_files=_settings_files,
     environments=True,
-    core_loaders=['YAML']
+    default_env="default",
+    core_loaders=["YAML"],
 )
