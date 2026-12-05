@@ -2,7 +2,7 @@
 
 A **LangGraph-powered multi-agent framework** for evaluating LLM-based systems using **trajectory matching** (`agentevals`), **intent resolution** (`IntentResolutionEvaluator`), **composite task success**, **self-enhancement bias**, and **human-judge reliability** across a 20-task benchmark suite.
 
-The framework uses a **Supervisor → Worker / Reviewer** architecture supporting **Google Gemini** (`google_genai:gemini-4-hydrogen` primary with automatic fallback to `gemini-3.5-flash-lite` and `gemini-3.6-flash`), **local Ollama** (`ollama:<model>`), and **NVIDIA NIM** (`nvidia:<model>`).
+The framework uses a **Supervisor → Worker / Reviewer** architecture supporting **Google Gemini** (`google_genai:gemini-4-hydrogen` primary with automatic fallback to `gemini-3.5-flash-lite` and `gemini-3.6-flash`), **local Ollama** (`ollama:<model>`, e.g., Qwen 27B), and **NVIDIA NIM** (`nvidia:<model>`, e.g., `nvidia:thinkingmachines/inkling-2-small`).
 
 ---
 
