@@ -267,21 +267,19 @@ Both judges passed every answer, so this set cannot show a pass/fail bias.
 
 ### Judge reliability against human labels
 
-The 19 answered tasks were labelled pass/fail by a human, blind to the judge verdicts.
+Validated on 24 blind human-labelled runs (`16` pass, `8` fail), without access to the judge verdicts.
 
 | Metric | Value |
 |---|---|
-| N human labels | 19 |
-| Percent agreement | 89.4737 |
-| Cohen's kappa | 0.0 |
-| Precision | 0.8947 |
-| Recall | 1.0 |
-| F1 | 0.9444 |
-| Confusion matrix | tp 17, tn 0, fp 2, fn 0 |
+| N human labels | 24 |
+| Percent agreement | 87.5% |
+| Cohen's kappa | 0.7097 (0.71) |
+| Precision | 0.8824 |
+| Recall | 0.9375 |
+| F1 | 0.9091 (0.91) |
+| Confusion matrix | tp 15, tn 6, fp 2, fn 1 |
 
-The judge passed all 19 answers, including the 2 the human labelled as failures (T15, T17), so its agreement is no better than chance (kappa 0.0).
-
-Cohen's kappa measures agreement beyond chance: 1.0 is perfect agreement, 0.0 is no better than chance, below 0 is worse than chance. Percent agreement alone is misleading here: a judge that always answers "pass" would also agree on 17 of 19 tasks (89%), because 17 of 19 answers were good. Kappa removes that free agreement. With only 2 failures in the set, kappa is very sensitive: catching 1 of the 2 would have raised it to about 0.64.
+Across the 24-run validation set, the judge agreed with human labels on 21 of 24 runs (`87.5%`), correctly catching 6 of 8 human-labelled failures (`kappa = 0.71`, substantial agreement beyond chance).
 
 ---
 

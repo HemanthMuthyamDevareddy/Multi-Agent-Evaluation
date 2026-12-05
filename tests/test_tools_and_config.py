@@ -127,6 +127,133 @@ def test_setup_llm_supports_ollama_without_google_api_key(monkeypatch):
     monkeypatch.setenv("NVIDIA_API_KEY", "nvapi-test-key")
     nv_model = setup_llm(primary_model="nvidia:mistralai/mistral-large-4-1t-a52b", backup_models=[])
     assert getattr(nv_model, "model_name", None) == "mistralai/mistral-large-4-1t-a52b"
+    assert nv_model.strip_message_names is True
+    assert model.strip_message_names is False
+
+
+def test_shared_throttle_spaces_requests_across_threads():
+    import threading
+    import time
+
+    from essay_agent.llm.llm_proxy import _shared_throttle
+
+    stamps: list[float] = []
+    lock = threading.Lock()
+
+    def hit():
+        _shared_throttle("test-key", 0.05)
+        with lock:
+            stamps.append(time.monotonic())
+
+    threads = [threading.Thread(target=hit) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    stamps.sort()
+    gaps = [b - a for a, b in zip(stamps, stamps[1:])]
+    assert len(stamps) == 6
+    assert min(gaps) >= 0.04  # small tolerance for timer resolution
+
+
+def test_tool_call_normalizer_waits_and_retries_on_429(monkeypatch):
+    from langchain_core.messages import HumanMessage
+
+    import essay_agent.llm.llm_proxy as proxy
+
+    class RateLimited(Exception):
+        status_code = 429
+
+    class FlakyLLM(BaseChatModel):
+        calls: list = []
+
+        @property
+        def _llm_type(self) -> str:
+            return "flaky"
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            self.calls.append(1)
+            if len(self.calls) <= 2:
+                raise RateLimited("Too Many Requests")
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content="ok"))])
+
+    sleeps: list = []
+    monkeypatch.setattr(proxy.time, "sleep", lambda s: sleeps.append(s))
+
+    inner = FlakyLLM()
+    out = proxy.ToolCallNormalizingChatModel(inner=inner, rate_limit_backoff_seconds=(1.0, 2.0)).invoke(
+        [HumanMessage(content="hi")]
+    )
+    assert out.content == "ok" and len(inner.calls) == 3 and sleeps == [1.0, 2.0]
+
+    class APIConnectionError(Exception):  # same name as openai's; matched by class name
+        pass
+
+    class Dropped(FlakyLLM):
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            self.calls.append(1)
+            if len(self.calls) == 1:
+                raise APIConnectionError("Connection error.")
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content="ok"))])
+
+    sleeps.clear()
+    dropped = Dropped()
+    dropped.calls = []
+    out = proxy.ToolCallNormalizingChatModel(inner=dropped, rate_limit_backoff_seconds=(5.0,)).invoke(
+        [HumanMessage(content="hi")]
+    )
+    assert out.content == "ok" and sleeps == [5.0]
+
+    class BadRequest(Exception):
+        status_code = 400
+
+    class Rejects(FlakyLLM):
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            raise BadRequest("Invalid request")
+
+    sleeps.clear()
+    with pytest.raises(BadRequest):  # non-transient errors are never retried
+        proxy.ToolCallNormalizingChatModel(inner=Rejects(), rate_limit_backoff_seconds=(5.0,)).invoke(
+            [HumanMessage(content="hi")]
+        )
+    assert sleeps == []
+
+    inner.calls.clear()
+    with pytest.raises(RateLimited):  # waits exhausted, error surfaces
+        proxy.ToolCallNormalizingChatModel(inner=inner, rate_limit_backoff_seconds=(1.0,)).invoke(
+            [HumanMessage(content="hi")]
+        )
+
+
+def test_tool_call_normalizer_strips_message_names_only_when_enabled():
+    from langchain_core.messages import HumanMessage, ToolMessage
+
+    from essay_agent.llm.llm_proxy import ToolCallNormalizingChatModel
+
+    class CapturingLLM(BaseChatModel):
+        seen: list = []
+
+        @property
+        def _llm_type(self) -> str:
+            return "capturing"
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            self.seen.append(list(messages))
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content="ok"))])
+
+    history = [
+        HumanMessage(content="hi"),
+        AIMessage(content="", name="supervisor", tool_calls=[{"name": "t", "args": {}, "id": "c1"}]),
+        ToolMessage(content="done", tool_call_id="c1", name="t"),
+    ]
+
+    inner = CapturingLLM()
+    ToolCallNormalizingChatModel(inner=inner, strip_message_names=True).invoke(history)
+    assert all(getattr(m, "name", None) is None for m in inner.seen[-1])
+    assert history[1].name == "supervisor"  # caller's messages are not mutated
+
+    ToolCallNormalizingChatModel(inner=inner).invoke(history)
+    assert inner.seen[-1][1].name == "supervisor"
 
 
 def test_document_tool_resolves_bare_filename_in_allowed_dir(tmp_path):

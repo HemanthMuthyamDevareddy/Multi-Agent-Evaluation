@@ -17,6 +17,8 @@ default:
     nvidia_max_retries: 3
     nvidia_reasoning_effort: "low"
     nvidia_min_interval_seconds: 1.6
+    nvidia_strip_message_names: true
+    nvidia_429_backoff_seconds: [60, 120, 240, 480]
   graph:
     recursion_limit: 16
   evaluation:

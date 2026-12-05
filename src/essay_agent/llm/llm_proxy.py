@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 import uuid
 from typing import Any, Optional
@@ -133,15 +134,60 @@ def normalize_ai_tool_calls(message: AIMessage, bound_schemas: dict[str, Optiona
     return message.model_copy(update={"content": "", "tool_calls": recovered})
 
 
+_SHARED_THROTTLE_LOCK = threading.Lock()
+_SHARED_THROTTLE_NEXT_SLOT: dict[str, float] = {}
+
+
+_TRANSIENT_EXC_NAMES = {"APIConnectionError", "APITimeoutError", "ConnectError", "ReadTimeout", "ConnectTimeout"}
+
+
+def _is_transient_provider_error(exc: BaseException) -> bool:
+    """HTTP 429/5xx, or a connection/timeout failure (exception name checked to avoid a hard openai import)."""
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int) and (status == 429 or status >= 500):
+        return True
+    return any(type(e).__name__ in _TRANSIENT_EXC_NAMES for e in (exc, exc.__cause__, exc.__context__) if e)
+
+
+def _shared_throttle(key: str, min_interval_seconds: float) -> None:
+    """Reserve the next request slot for `key`; slots are at least `min_interval_seconds` apart."""
+    with _SHARED_THROTTLE_LOCK:
+        now = time.monotonic()
+        slot = max(now, _SHARED_THROTTLE_NEXT_SLOT.get(key, 0.0))
+        _SHARED_THROTTLE_NEXT_SLOT[key] = slot + min_interval_seconds
+    wait = slot - time.monotonic()
+    if wait > 0:
+        time.sleep(wait)
+
+
 class ToolCallNormalizingChatModel(BaseChatModel):
     """Wrapper around local/OpenAI-compatible models that recovers textual tool calls, strips invalid handoff args, and throttles requests."""
 
     inner: BaseChatModel
     min_interval_seconds: float = 0.0
+    # Some OpenAI-compatible endpoints (e.g. NVIDIA-hosted thinkingmachines/inkling-2-small) reject
+    # any message carrying a `name` field with HTTP 400. langgraph-supervisor sets `name` on agent
+    # messages, so this drops it from outgoing copies; the graph state itself is not changed.
+    strip_message_names: bool = False
+    # When set, all instances with the same key share one thread-safe throttle, so the
+    # interval holds across agent/judge instances and parallel benchmark workers.
+    rate_limit_key: Optional[str] = None
+    # Extra waits (seconds) after a transient provider error (HTTP 429/5xx, connection loss, timeout)
+    # that survived the client's own quick retries. NVIDIA's per-model limits send no Retry-After
+    # header and a dropped network outlasts the client's few-second backoff, so longer waits are needed.
+    rate_limit_backoff_seconds: tuple[float, ...] = ()
     _last_request_ts: float = PrivateAttr(default=0.0)
+
+    def _prepare_messages(self, messages: list[BaseMessage]) -> list[BaseMessage]:
+        if not self.strip_message_names:
+            return messages
+        return [m.model_copy(update={"name": None}) if getattr(m, "name", None) else m for m in messages]
 
     def _respect_rate_limit(self) -> None:
         if self.min_interval_seconds <= 0:
+            return
+        if self.rate_limit_key:
+            _shared_throttle(self.rate_limit_key, self.min_interval_seconds)
             return
         now = time.monotonic()
         wait = self.min_interval_seconds - (now - self._last_request_ts)
@@ -190,8 +236,20 @@ class ToolCallNormalizingChatModel(BaseChatModel):
         run_manager: Optional[CallbackManagerForLLMRun] = None,
         **kwargs: Any,
     ) -> ChatResult:
-        self._respect_rate_limit()
-        result = self.inner._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+        prepared = self._prepare_messages(messages)
+        for wait in (*self.rate_limit_backoff_seconds, None):
+            self._respect_rate_limit()
+            try:
+                result = self.inner._generate(prepared, stop=stop, run_manager=run_manager, **kwargs)
+                break
+            except Exception as exc:
+                if wait is None or not _is_transient_provider_error(exc):
+                    raise
+                logger.warning(
+                    "Transient provider error from %s (%s); waiting %ss before retrying",
+                    self.model_name, type(exc).__name__, wait,
+                )
+                time.sleep(wait)
         return self._normalize_result(result, kwargs)
 
     async def _agenerate(
@@ -202,7 +260,9 @@ class ToolCallNormalizingChatModel(BaseChatModel):
         **kwargs: Any,
     ) -> ChatResult:
         self._respect_rate_limit()
-        result = await self.inner._agenerate(messages, stop=stop, run_manager=run_manager, **kwargs)
+        result = await self.inner._agenerate(
+            self._prepare_messages(messages), stop=stop, run_manager=run_manager, **kwargs
+        )
         return self._normalize_result(result, kwargs)
 
     def bind_tools(
@@ -481,6 +541,11 @@ def _create_single_chat_model(model_name: str, *, max_retries_override: Optional
         return ToolCallNormalizingChatModel(
             inner=ChatOpenAI(**nvidia_kwargs),
             min_interval_seconds=nvidia_min_interval,
+            strip_message_names=bool(settings.get("llm.nvidia_strip_message_names", True)),
+            rate_limit_key="nvidia",
+            rate_limit_backoff_seconds=tuple(
+                float(s) for s in settings.get("llm.nvidia_429_backoff_seconds", [60, 120, 240, 480])
+            ),
         )
 
     kwargs: dict[str, Any] = {
