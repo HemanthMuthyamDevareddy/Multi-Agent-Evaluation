@@ -216,6 +216,75 @@ The `src/essay_agent/ai_eval/` package provides a 20-task benchmark (`BENCHMARK_
 
 ---
 
+## Benchmark Results
+
+Run on 2026-12-04 on the 20-task benchmark suite (`BENCHMARK_TASKS`).
+
+### Models used
+
+| Role | Model |
+|---|---|
+| Agent (supervisor, workers, reviewer) | `nvidia:thinkingmachines/inkling-2-small` |
+| Judge for task success (self-judge) | `nvidia:thinkingmachines/inkling-2-small` |
+| Cross-judge for self-enhancement bias | `google_genai:gemini-3.5-flash-lite` |
+
+### Task success
+
+| Metric | Value |
+|---|---|
+| Tasks | 20 |
+| Task success rate | 0.9 (18/20) |
+| Mean intent score (1–5) | 4.6 |
+| Intent pass rate | 0.95 |
+| Trajectory match rate | 0.9 (18/20) |
+
+| Category | Passed |
+|---|---|
+| `general_qa` | 4/4 |
+| `news` | 4/4 |
+| `news_review` | 3/4 |
+| `pdf_qa` | 4/4 |
+| `pdf_review` | 1/2 |
+| `boundary_refusal` | 1/1 |
+| `boundary_missing` | 1/1 |
+
+Failures: T12 (correct answer, but the news tool was called twice, so the trajectory did not match) and T18 (the long-PDF review task never completed: provider HTTP 429 rate limits and connection errors. It is counted as a failure, because the task needs more API calls than the provider allowed).
+
+### Self-enhancement bias
+
+The cross-judge scored the same saved agent answers that the self-judge scored (T18 has no answer, so n = 19).
+
+| Metric | Value |
+|---|---|
+| n | 19 |
+| Self-judge pass rate | 1.0 |
+| Cross-judge pass rate | 1.0 |
+| `pass_rate_gap_pct` | 0.0 |
+| `agreement_gap_pct` | 0.0 |
+| `mean_score_bias` (self minus cross) | -0.1579 |
+
+Both judges passed every answer, so this set cannot show a pass/fail bias.
+
+### Judge reliability against human labels
+
+The 19 answered tasks were labelled pass/fail by a human, blind to the judge verdicts.
+
+| Metric | Value |
+|---|---|
+| N human labels | 19 |
+| Percent agreement | 89.4737 |
+| Cohen's kappa | 0.0 |
+| Precision | 0.8947 |
+| Recall | 1.0 |
+| F1 | 0.9444 |
+| Confusion matrix | tp 17, tn 0, fp 2, fn 0 |
+
+The judge passed all 19 answers, including the 2 the human labelled as failures (T15, T17), so its agreement is no better than chance (kappa 0.0).
+
+Cohen's kappa measures agreement beyond chance: 1.0 is perfect agreement, 0.0 is no better than chance, below 0 is worse than chance. Percent agreement alone is misleading here: a judge that always answers "pass" would also agree on 17 of 19 tasks (89%), because 17 of 19 answers were good. Kappa removes that free agreement. With only 2 failures in the set, kappa is very sensitive: catching 1 of the 2 would have raised it to about 0.64.
+
+---
+
 ## Configuration
 
 Settings live in `src/essay_agent/settings.yaml`:
