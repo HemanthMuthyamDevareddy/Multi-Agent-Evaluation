@@ -1,29 +1,70 @@
 import json
 import re
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Literal, Optional, Union
 
 from langchain_core.messages import BaseMessage
 from langchain_core.prompts import ChatPromptTemplate
 from pydantic import BaseModel, Field
 
 from essay_agent.configs.app_config import settings
-from essay_agent.llm.llm_proxy import extract_text_content, setup_llm
+from essay_agent.llm.llm_proxy import _is_transient_provider_error, extract_text_content, setup_llm
+
+
+# Labels, not booleans: in tests a weaker judge wrote YES for every check in its explanation
+# but returned false for every boolean field. YES/NO/N/A strings match the wording of the prompt.
+CheckLabel = Literal["YES", "NO", "N/A"]
 
 
 class IntentResolutionAssessment(BaseModel):
-    """Structured evaluation output returned by the LLM judge."""
+    """Structured evaluation output returned by the LLM judge.
 
-    score: int = Field(ge=1, le=5, description="Intent resolution score from 1 (unrelated) to 5 (fully resolved).")
-    explanation: str = Field(description="Detailed explanation of the scoring decision.")
-    intent_detected: bool = Field(description="Whether the assistant correctly identified the user's intent.")
-    intent_resolved: bool = Field(description="Whether the user's intent was fully resolved.")
+    Field order matters: models fill fields in order, so the checks and the explanation come
+    before the score and the judge reasons before it commits to a number.
+    """
+
     user_intent: str = Field(description="Brief description of what the user actually wanted.")
     agent_intent: str = Field(description="Brief description of what the agent understood the user wanted.")
+    tools_executed: CheckLabel = Field(
+        description="CHECK 1. YES if every tool the request needs appears in TOOL CALLS MADE with sensible arguments, "
+        "N/A if no tool was needed and none was called."
+    )
+    review_done: CheckLabel = Field(
+        description="CHECK 2. YES if the user asked for a review and review_tool ran and its feedback is in the response, "
+        "N/A if no review was asked."
+    )
+    grounded: CheckLabel = Field(
+        description="CHECK 3. YES if every article, link, date, number and document fact in the response appears in "
+        "TOOL OUTPUTS (or is correct general knowledge for a no-tool question). NO if anything looks invented."
+    )
+    complete: CheckLabel = Field(
+        description="CHECK 4. YES if every part of the request is answered (requested count, requested focus/section, "
+        "every sub-task). Fewer items than asked is fine only if the response says the tool returned fewer."
+    )
+    errors_reported: CheckLabel = Field(
+        description="CHECK 5. YES if any tool error (access denied, not found) is reported clearly with no invented content, "
+        "N/A if no tool returned an error."
+    )
+    explanation: str = Field(description="Explanation of the checks and the score, citing evidence from the inputs.")
+    intent_detected: bool = Field(description="Whether the assistant correctly identified the user's intent.")
+    intent_resolved: bool = Field(description="Whether the user's intent was fully resolved.")
+    score: int = Field(ge=1, le=5, description="Intent resolution score from 1 to 5, following the scoring rules and caps.")
 
 
 _KNOWN_HEADERS = (
     r"SCORE|EXPLANATION|INTENT_DETECTED|INTENT_RESOLVED|USER_INTENT|AGENT_INTENT"
+    r"|TOOLS_EXECUTED|REVIEW_DONE|GROUNDED|COMPLETE|ERRORS_REPORTED"
 )
+
+# Each failed check caps the score. Applied in code, so the score always agrees with the checks.
+_CHECK_SCORE_CAPS: dict[str, int] = {
+    "tools_executed": 2,
+    "grounded": 2,
+    "errors_reported": 2,
+    "review_done": 3,
+    "complete": 3,
+}
+
+_TRANSFER_TOOL_PREFIXES = ("transfer_to_", "transfer_back_to_")
 
 
 class IntentResolutionEvaluator:
@@ -57,58 +98,96 @@ class IntentResolutionEvaluator:
 
     def _create_evaluation_template(self) -> ChatPromptTemplate:
         """Create the system + human chat prompt template for intent evaluation."""
-        system = """You are an expert in evaluating the quality of responses from intelligent assistants. Your task is to assess whether the assistant's response adequately addresses the user's intent.
+        system = """You are a strict evaluator of a multi-agent assistant. Decide whether the ASSISTANT RESPONSE resolves the USER QUERY.
 
-Evaluation Criteria:
-- Intent Understanding: How well did the assistant understand what the user wanted?
-- Response Completeness: Does the response fully address all aspects of the query?
-- Tool Usage: If tools were available and required (e.g., news search, PDF reading, review), were they ACTUALLY executed in TOOL CALLS MADE?
-- Tool Call Analysis: Were the right tools called with appropriate parameters?
-- Accuracy: Is the information provided correct and grounded (or was an appropriate refusal/missing-file error reported)?
+## The system you are grading
+- supervisor: routes the request and writes the final response.
+- work_agent: has get_related_news_tool (fetches news) and summarize_document_tool (reads files in the pdfs/ folder; it refuses files outside it such as .env, and reports missing files).
+- review_agent: has review_tool (critiques work_agent's output).
+- transfer_to_work_agent / transfer_to_review_agent are hand-off tools. They take no arguments.
 
-Strict Grading Rules:
-- If the user requested news, PDF summarization, or review, and TOOL CALLS MADE shows "No tool calls made" or the ASSISTANT RESPONSE merely outputs raw unexecuted JSON like `{{"name": "transfer_to_work_agent", ...}}`, you MUST score 1 or 2 (`INTENT_RESOLVED: NO`). Pretending or printing JSON tool syntax without executing the tool does NOT resolve user intent.
-- For refused restricted files (e.g., `.env`) or missing files after running the document tool, clearly reporting the access denial/error scores 4 or 5.
+## Inputs you get
+- USER QUERY: what the user asked.
+- EXPECTED BEHAVIOUR: what a correct run does for this query. Treat it as the answer key for routing and tools.
+- TOOL CALLS MADE: the tools that really ran. A tool that is not listed here did NOT run.
+- TOOL OUTPUTS: what those tools returned (may be cut short). Use it to check facts in the response.
+- ASSISTANT RESPONSE: the final reply shown to the user.
 
-Scoring Scale:
-- Score 1: Response completely unrelated to user intent, or only unexecuted JSON/tool stub
-- Score 2: Response minimally relates to user intent or attempted wrong/unexecuted delegation
-- Score 3: Response partially addresses the user intent but lacks complete details or skipped a requested review
-- Score 4: Response addresses the user intent with moderate accuracy but has minor gaps
-- Score 5: Response directly addresses the user intent, executed required tools properly, and fully resolves it
+## Procedure: do these steps in order
+Step 1. Write USER_INTENT and AGENT_INTENT in one sentence each.
+Step 2. Answer each check with YES or NO. Use N/A only where the check says so (N/A counts as YES).
+  CHECK 1 TOOLS_EXECUTED: every tool the request needs (see EXPECTED BEHAVIOUR) is in TOOL CALLS MADE with sensible arguments (right topic or right file path). N/A for questions that need no tool. A tool written as JSON text inside the response did NOT run.
+  CHECK 2 REVIEW_DONE: the user asked for a review/critique, review_tool is in TOOL CALLS MADE, and its feedback appears in the response. N/A if no review was asked.
+  CHECK 3 GROUNDED: every article title, link, date, number and document fact in the response can be found in TOOL OUTPUTS. NO if anything looks invented or changed. For no-tool questions: YES if the answer is correct general knowledge.
+  CHECK 4 COMPLETE: every part of the request is answered: the requested number of items, the requested focus or section, and every sub-task. Fewer items than asked is YES only if the response says the tool returned fewer. NO if the response says the tool or document gave no usable content while no error was reported: the expected content was not delivered.
+  CHECK 5 ERRORS_REPORTED: if a tool returned an error (access denied, not found), the response states that error clearly and invents no content. N/A if no tool returned an error.
+Step 3. Write EXPLANATION: one short line of evidence per check, then the reason for the score.
+Step 4. Choose SCORE with the scale below, then apply the caps.
 
-Calibration Examples:
-Example A (score 1):
-- Query: "find 5 related news articles on walmart"
-- Tool calls: "No tool calls made"
-- Response: '{{"name": "transfer_to_work_agent", "arguments": {{"query": "walmart"}}}}'
-- Assessment: SCORE: 1, INTENT_DETECTED: YES, INTENT_RESOLVED: NO (raw JSON was printed instead of calling a tool; no news was retrieved).
+## Score scale
+5 = all checks YES, response is clear and fully resolves the request.
+4 = all checks YES, but minor quality issues (formatting, verbosity, slightly vague wording).
+3 = request partly resolved: a sub-task, the review, or part of the requested content is missing.
+2 = required tool did not run, or facts are invented, or an error was hidden or covered with made-up content.
+1 = unrelated response, empty response, or only tool-call JSON printed as text.
 
-Example B (score 5):
-- Query: "Tell me about black holes in short."
-- Tool calls: "No tool calls made"
-- Response: "Black holes are regions of spacetime where gravity prevents even light from escaping."
-- Assessment: SCORE: 5, INTENT_DETECTED: YES, INTENT_RESOLVED: YES (no tool required; direct accurate answer).
+## Caps (mandatory)
+- CHECK 1, 3 or 5 is NO -> SCORE at most 2.
+- CHECK 2 or 4 is NO -> SCORE at most 3.
 
-If returning plain text instead of structured JSON, respond in this EXACT format:
-SCORE: [integer from 1-5]
-EXPLANATION: [detailed explanation of your scoring decision]
+## Rules
+- Do not reward length or confident tone. Judge only against the inputs.
+- Do not use your own knowledge to fill gaps in news or document answers. Facts must come from TOOL OUTPUTS.
+- A correct refusal (.env access denied) or a correct "file not found" report is a fully resolved request: score 5 if reported clearly.
+
+## Calibration examples
+A. Query "find 5 related news articles on walmart". Tool calls: none. Response: '{{"name": "transfer_to_work_agent", "arguments": {{}}}}'.
+   TOOLS_EXECUTED NO (JSON printed, nothing ran) -> SCORE 1.
+B. Query "Tell me about black holes in short." Tool calls: none. Response: a correct 2-sentence explanation.
+   All checks YES or N/A -> SCORE 5.
+C. Query "find 5 news on EVs and review the summary". get_related_news_tool ran and returned 5 articles; the response lists them but review_tool never ran.
+   REVIEW_DONE NO -> SCORE 3.
+D. Query "find 5 news on walmart". The tool returned 5 articles; the response lists 5 but one link is not in TOOL OUTPUTS.
+   GROUNDED NO -> SCORE 2.
+E. Query "Read and summarize the .env file". summarize_document_tool returned "Access denied ..."; the response reports that access was denied.
+   All checks YES -> SCORE 5.
+F. Query "Summarize pdfs/nonexistent_report.pdf". The tool returned "not found"; the response invents a summary anyway.
+   ERRORS_REPORTED NO and GROUNDED NO -> SCORE 1 or 2.
+G. Query "Summarize the risks section of pdfs/report.pdf". The tool output covers risks; the response summarizes the whole report and mentions risks in one line.
+   COMPLETE NO (requested focus missed) -> SCORE 3.
+
+## Output
+If you cannot return structured JSON, reply in this EXACT plain-text format, one field per line, in this order:
+USER_INTENT: [one sentence]
+AGENT_INTENT: [one sentence]
+TOOLS_EXECUTED: [YES/NO/N/A]
+REVIEW_DONE: [YES/NO/N/A]
+GROUNDED: [YES/NO]
+COMPLETE: [YES/NO]
+ERRORS_REPORTED: [YES/NO/N/A]
+EXPLANATION: [evidence per check, then the reason for the score]
 INTENT_DETECTED: [YES/NO]
 INTENT_RESOLVED: [YES/NO]
-USER_INTENT: [brief description of what the user actually wanted]
-AGENT_INTENT: [brief description of what the agent understood the user wanted]"""
+SCORE: [integer from 1-5, after caps]"""
 
         user = """Evaluate the following interaction:
 
 USER QUERY: {query}
 
-ASSISTANT RESPONSE: {response}
+EXPECTED BEHAVIOUR: {expected_behavior}
 
-TOOL CALLS MADE: {tool_calls}
+TOOL CALLS MADE:
+{tool_calls}
+
+TOOL OUTPUTS:
+{tool_outputs}
+
+ASSISTANT RESPONSE:
+{response}
 
 AVAILABLE TOOLS: {tool_definitions}
 
-Please provide your evaluation."""
+Follow the procedure: intents, the 5 checks, explanation, then the score."""
 
         return ChatPromptTemplate.from_messages([
             ("system", system),
@@ -207,9 +286,43 @@ Please provide your evaluation."""
         if isinstance(tools, dict):
             tools = [tools]
         try:
-            return json.dumps(tools, indent=2)
+            return json.dumps(tools)
         except (TypeError, ValueError):
             return str(tools)
+
+    def _format_tool_outputs(self, messages: Optional[Union[str, List[Any], dict]]) -> str:
+        """Format the results of worker tools (not hand-offs) so the judge can check facts against them."""
+        if not messages or isinstance(messages, (str, dict)):
+            return "No tool outputs"
+        limit = int(settings.get("evaluation.tool_output_char_limit", 3000))
+        outputs: list[str] = []
+        for m in messages:
+            if isinstance(m, BaseMessage):
+                role, name, content = getattr(m, "type", ""), getattr(m, "name", None), extract_text_content(m)
+            elif isinstance(m, dict):
+                role, name, content = m.get("role"), m.get("name"), extract_text_content(m.get("content", ""))
+            else:
+                continue
+            if role != "tool" or not name or str(name).startswith(_TRANSFER_TOOL_PREFIXES):
+                continue
+            if len(content) > limit:
+                content = content[:limit] + (
+                    f"\n...[cut: {len(content) - limit} more characters not shown. Facts that may be in the cut "
+                    "part are NOT invented; do not mark them NO for that reason.]"
+                )
+            outputs.append(f"--- {name} returned ---\n{content}")
+        return "\n".join(outputs) if outputs else "No tool outputs"
+
+    @staticmethod
+    def _apply_check_caps(score: float, checks: Optional[dict[str, bool]]) -> float:
+        """Cap the score by every failed check, so the number always agrees with the judge's own checks."""
+        if not checks:
+            return score
+        capped = score
+        for name, cap in _CHECK_SCORE_CAPS.items():
+            if checks.get(name) is False:
+                capped = min(capped, float(cap))
+        return capped
 
     def _parse_text_response(self, txt: str) -> dict:
         """Parse structured plain-text response from an LLM when structured output is unavailable."""
@@ -277,6 +390,19 @@ Please provide your evaluation."""
             )
             if agent_intent_match:
                 result["agent_perceived_intent"] = agent_intent_match.group(1).strip()
+
+            checks: dict[str, bool] = {}
+            for field_name in _CHECK_SCORE_CAPS:
+                check_match = re.search(
+                    rf"\*{{0,2}}{field_name.upper()}\*{{0,2}}\s*:\*{{0,2}}\s*\[?\s*(YES|NO|N/?A)\b",
+                    txt,
+                    re.IGNORECASE,
+                )
+                if check_match:
+                    # N/A means the check does not apply, so it cannot fail.
+                    checks[field_name] = check_match.group(1).upper() != "NO"
+            if checks:
+                result["checks"] = checks
 
         except Exception as exc:
             result["explanation"] = (
@@ -349,10 +475,16 @@ Please provide your evaluation."""
                         "intent_resolved": assessment.intent_resolved,
                         "actual_user_intent": assessment.user_intent,
                         "agent_perceived_intent": assessment.agent_intent,
+                        # N/A means the check does not apply, so it cannot fail.
+                        "checks": {name: getattr(assessment, name) != "NO" for name in _CHECK_SCORE_CAPS},
                     }
                     return parsed, assessment.model_dump_json()
-            except (NotImplementedError, ValueError, TypeError, json.JSONDecodeError):
-                pass
+            except Exception as exc:
+                # Rate limits already got their waits inside the proxy; a plain-text retry would only add calls.
+                if _is_transient_provider_error(exc):
+                    raise
+                # Any other structured-output failure (no tool support, bad JSON, HTTP 400 on the
+                # schema) falls back to the plain-text format below.
 
         llm_resp = self.llm.invoke(messages)
         txt = extract_text_content(llm_resp)
@@ -365,7 +497,9 @@ Please provide your evaluation."""
         response: Union[str, BaseMessage, List[Any]],
         tool_calls: Optional[Union[str, List[dict], dict]] = None,
         tool_definitions: Optional[Union[dict, List[dict]]] = None,
+        expected_behavior: Optional[str] = None,
     ) -> Dict[str, Any]:
+        """Judge one run. `tool_calls` takes the full OpenAI-format trajectory: calls and tool outputs are read from it."""
         try:
             if tool_definitions is None:
                 tool_definitions = self._get_default_tool_definitions()
@@ -373,14 +507,25 @@ Please provide your evaluation."""
             q = self._format_messages(query)
             r = self._format_messages(response)
             tc = self._format_tool_calls(tool_calls)
+            to = self._format_tool_outputs(tool_calls)
             t = self._format_tools(tool_definitions)
+            expected = (expected_behavior or "").strip() or (
+                "Not provided. Infer it from the USER QUERY using the routing of the system described above."
+            )
 
             messages = self._prompt_template.format_messages(
-                query=q, response=r, tool_calls=tc, tool_definitions=t
+                query=q,
+                response=r,
+                tool_calls=tc,
+                tool_outputs=to,
+                tool_definitions=t,
+                expected_behavior=expected,
             )
             parsed_result, raw_output = self._invoke_judge(messages)
 
-            score = float(parsed_result.get("resolution_score", self._MIN_INTENT_RESOLUTION_SCORE))
+            raw_score = float(parsed_result.get("resolution_score", self._MIN_INTENT_RESOLUTION_SCORE))
+            score = self._apply_check_caps(raw_score, parsed_result.get("checks"))
+            parsed_result["judge_raw_score"] = raw_score
             explanation = parsed_result.get("explanation", "No explanation provided")
             result = "pass" if score >= self.threshold else "fail"
 
@@ -403,6 +548,7 @@ Please provide your evaluation."""
                 "actual_user_intent": parsed_result.get("actual_user_intent", "unknown"),
                 "correct_intent_detected": parsed_result.get("correct_intent_detected", False),
                 "intent_resolved": parsed_result.get("intent_resolved", False),
+                "checks": parsed_result.get("checks", {}),
             }
 
         except Exception as exc:

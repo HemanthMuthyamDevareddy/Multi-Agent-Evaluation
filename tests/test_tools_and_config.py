@@ -40,9 +40,22 @@ def test_document_tool_chunks_large_files_and_extracts_shipped_pdf(tmp_path):
     doc_file.write_text(("Paragraph line.\n" * 6000), encoding="utf-8")
 
     echo = EchoLLM()
-    result = summarize_document(str(doc_file), prompt="Summarize", llm=echo, allowed_dir=allowed)
+    cache_dir = tmp_path / "cache"
+    result = summarize_document(str(doc_file), prompt="Summarize", llm=echo, allowed_dir=allowed, cache_dir=cache_dir)
     assert len(echo.calls) >= 2
     assert result.startswith("SUMMARY_PART_")
+
+    # Second question on the same document: section notes come from the cache, so only the final call runs.
+    echo2 = EchoLLM()
+    summarize_document(str(doc_file), prompt="List the risks", llm=echo2, allowed_dir=allowed, cache_dir=cache_dir)
+    assert len(echo2.calls) == 1
+    assert "List the risks" in echo2.calls[0]
+    assert len(list(cache_dir.glob("*.json"))) == 1
+
+    # use_cache=False rebuilds the notes.
+    echo3 = EchoLLM()
+    summarize_document(str(doc_file), prompt="Summarize", llm=echo3, allowed_dir=allowed, cache_dir=cache_dir, use_cache=False)
+    assert len(echo3.calls) == len(echo.calls)
 
     spm_pdf = PROJECT_ROOT / "pdfs" / "IPCC_AR6_SYR_SPM.pdf"
     extracted = extract_text_from_pdf(spm_pdf)
@@ -130,6 +143,12 @@ def test_setup_llm_supports_ollama_without_google_api_key(monkeypatch):
     assert nv_model.strip_message_names is True
     assert model.strip_message_names is False
 
+    from essay_agent.llm.llm_proxy import is_local_chat_model
+
+    # Hosted NVIDIA models use large document chunks; only the Ollama endpoint counts as local.
+    assert is_local_chat_model(model) is True
+    assert is_local_chat_model(nv_model) is False
+
 
 def test_shared_throttle_spaces_requests_across_threads():
     import threading
@@ -185,6 +204,16 @@ def test_tool_call_normalizer_waits_and_retries_on_429(monkeypatch):
         [HumanMessage(content="hi")]
     )
     assert out.content == "ok" and len(inner.calls) == 3 and sleeps == [1.0, 2.0]
+
+    from essay_agent.llm.usage import track_usage
+
+    inner.calls.clear()
+    with track_usage() as usage:
+        proxy.ToolCallNormalizingChatModel(inner=inner, rate_limit_backoff_seconds=(1.0, 2.0)).invoke(
+            [HumanMessage(content="hi")]
+        )
+    snap = usage.snapshot()
+    assert snap["calls"] == 1 and snap["retries"] == 2
 
     class APIConnectionError(Exception):  # same name as openai's; matched by class name
         pass

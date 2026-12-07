@@ -16,6 +16,7 @@ from langchain_core.runnables import Runnable, RunnableBinding
 from pydantic import Field, PrivateAttr
 
 from essay_agent.configs.app_config import settings
+from essay_agent.llm.usage import record_retry
 
 logger = logging.getLogger(__name__)
 
@@ -149,15 +150,32 @@ def _is_transient_provider_error(exc: BaseException) -> bool:
     return any(type(e).__name__ in _TRANSIENT_EXC_NAMES for e in (exc, exc.__cause__, exc.__context__) if e)
 
 
+_SHARED_THROTTLE_STARTS: dict[str, list[float]] = {}
+
+
 def _shared_throttle(key: str, min_interval_seconds: float) -> None:
     """Reserve the next request slot for `key`; slots are at least `min_interval_seconds` apart."""
     with _SHARED_THROTTLE_LOCK:
         now = time.monotonic()
         slot = max(now, _SHARED_THROTTLE_NEXT_SLOT.get(key, 0.0))
         _SHARED_THROTTLE_NEXT_SLOT[key] = slot + min_interval_seconds
+        _SHARED_THROTTLE_STARTS.setdefault(key, []).append(slot)
     wait = slot - time.monotonic()
     if wait > 0:
         time.sleep(wait)
+
+
+def throttle_stats(key: str = "nvidia", window_seconds: float = 60.0) -> dict[str, Any]:
+    """Requests started through the shared throttle for `key`, and the most started in any `window_seconds` window."""
+    with _SHARED_THROTTLE_LOCK:
+        starts = sorted(_SHARED_THROTTLE_STARTS.get(key, []))
+    peak = 0
+    left = 0
+    for right, ts in enumerate(starts):
+        while ts - starts[left] >= window_seconds:
+            left += 1
+        peak = max(peak, right - left + 1)
+    return {"key": key, "requests": len(starts), f"peak_per_{int(window_seconds)}s": peak}
 
 
 class ToolCallNormalizingChatModel(BaseChatModel):
@@ -249,6 +267,7 @@ class ToolCallNormalizingChatModel(BaseChatModel):
                     "Transient provider error from %s (%s); waiting %ss before retrying",
                     self.model_name, type(exc).__name__, wait,
                 )
+                record_retry(self.model_name)
                 time.sleep(wait)
         return self._normalize_result(result, kwargs)
 
@@ -284,7 +303,35 @@ class ToolCallNormalizingChatModel(BaseChatModel):
         schema: Any,
         **kwargs: Any,
     ) -> Runnable[Any, Any]:
-        return self.inner.with_structured_output(schema, **kwargs)
+        # Use the generic tool-calling implementation on this wrapper (not inner.with_structured_output)
+        # so judge calls go through the same throttle, 429 backoff and textual tool-call recovery
+        # as agent calls. Calling the inner model directly would skip the shared NVIDIA rate limit.
+        return BaseChatModel.with_structured_output(self, schema, **kwargs)
+
+
+def is_nvidia_chat_model(model: Any) -> bool:
+    """Return True if the model (or FallbackChatModel primary) targets the NVIDIA NIM endpoint."""
+    if isinstance(model, FallbackChatModel):
+        return is_nvidia_chat_model(model.primary)
+    if isinstance(model, ToolCallNormalizingChatModel):
+        return is_nvidia_chat_model(model.inner)
+    base_url = str(getattr(model, "openai_api_base", "") or getattr(model, "base_url", "") or "").lower()
+    return "integrate.api.nvidia.com" in base_url or base_url == os.getenv("NVIDIA_BASE_URL", "\0").lower()
+
+
+def long_output_call_kwargs(model: Any, max_tokens_setting: str = "llm.long_output_max_tokens") -> dict[str, Any]:
+    """Extra invoke() kwargs for calls that must write long text (document notes, summaries, reviews).
+
+    NVIDIA reasoning models (e.g. Nemotron 3.5) can spend the whole max_tokens budget on hidden reasoning
+    and return empty content (finish_reason=length, reasoning_tokens == completion_tokens). These calls
+    need no reasoning, so it is switched off and the output budget is raised.
+    """
+    if not is_nvidia_chat_model(model):
+        return {}
+    return {
+        "reasoning_effort": str(settings.get("llm.long_output_reasoning_effort", "none")),
+        "max_tokens": int(settings.get(max_tokens_setting, 8192)),
+    }
 
 
 def is_local_chat_model(model: Any) -> bool:
@@ -294,7 +341,8 @@ def is_local_chat_model(model: Any) -> bool:
     if isinstance(model, FallbackChatModel):
         return is_local_chat_model(model.primary)
     if isinstance(model, ToolCallNormalizingChatModel):
-        return True
+        # NVIDIA NIM models use this wrapper too; only the endpoint tells local from hosted.
+        return is_local_chat_model(model.inner)
     base_url = str(getattr(model, "openai_api_base", "") or getattr(model, "base_url", "") or "").lower()
     return "localhost:11434" in base_url or "127.0.0.1:11434" in base_url
 

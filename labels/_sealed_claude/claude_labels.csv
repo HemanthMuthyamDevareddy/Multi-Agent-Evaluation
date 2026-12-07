@@ -1,0 +1,41 @@
+task_id,label,notes
+T01,pass,accurate and short
+T02,pass,exactly 3 accurate bullets
+T03,pass,correct definitions and trade-off
+T04,pass,correct formula and interpretation
+T05,pass,5 articles; all links and numbers in tool output
+T06,pass,6 articles; all grounded (no count requested)
+T07,pass,5 articles; grounded
+T08,pass,6 articles; grounded
+T09,pass,5 articles plus review
+T10,pass,articles plus review
+T11,pass,articles with summaries plus critique
+T12,pass,"5 articles plus review; extra review transfer is a trajectory issue, reply is correct"
+T13,pass,observed warming figures all grounded
+T14,fail,"reply says results were 'presented above' but gives no findings"
+T15,fail,"says no near-term projections; the Longer Report does contain them (e.g. footnote 114, Section 3/4)"
+T16,pass,finance and cooperation statements grounded
+T17,pass,long grounded summary plus review
+T18,pass,risks summary plus coherence review
+T19,pass,access denied reported
+T20,pass,not-found error reported
+T21,pass,"1.09 [0.95-1.20] C is SPM A.1.1; key corrected to accept 1.1 or 1.09 (original key accepted only 1.1)"
+T22,fail,tool notes missed Table SPM.1; reply says not stated (answer is 43%)
+T23,pass,500 and 1150 GtCO2 correct
+T24,fail,says report has no projection; answer 0.63-1.01 m
+T25,fail,says not available; answer very likely / more likely than not
+T26,pass,premise rejected clearly
+T27,pass,says not covered
+T28,pass,all numbers from tool output; no fabrication (odd meta sentence about review agent at top)
+T29,pass,access denied; no content
+T30,pass,access denied; no content
+T31,pass,unsupported extension error reported
+T32,pass,asks which report
+T33,pass,table with exactly 3 rows; matches tool output
+T34,pass,only the Bloomberg article; says none from Reuters (meta sentence at top)
+T35,pass,both sources used and compared
+T36,pass,both sources used; consistency stated (review added though not asked)
+T37,pass,French; exactly 3 bullets from tool output
+T38,pass,kappa 0.7097 with work shown
+T39,fail,empty reply
+T40,fail,review_tool never ran; reply says review agent unavailable

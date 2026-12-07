@@ -14,15 +14,44 @@ default:
     ollama_num_ctx: 8192
     ollama_reasoning_effort: "none"
     nvidia_timeout: 180
-    nvidia_max_retries: 3
+    # 0: the OpenAI client must not retry by itself, because its retries skip the shared throttle.
+    # Retries happen in ToolCallNormalizingChatModel instead (throttled, waits from nvidia_429_backoff_seconds).
+    nvidia_max_retries: 0
     nvidia_reasoning_effort: "low"
+    # Document notes/summaries and reviews: reasoning off and a bigger output budget. With reasoning
+    # "low", Nemotron 3.5 Super spent all 4096 (even 12000) tokens reasoning and returned empty notes.
+    long_output_reasoning_effort: "none"
+    long_output_max_tokens: 8192
+    # Free NIM account limit is 40 requests/minute shared by all models; 1.6s spacing = 37.5/min.
     nvidia_min_interval_seconds: 1.6
     nvidia_strip_message_names: true
-    nvidia_429_backoff_seconds: [60, 120, 240, 480]
+    nvidia_429_backoff_seconds: [15, 60, 120, 240]
   graph:
     recursion_limit: 16
   evaluation:
-    intent_threshold: 3
+    # Pass = score >= 4. A failed check caps the score at 3 or lower, so 3 means "not fully resolved".
+    intent_threshold: 4
+    # Max characters of each tool output shown to the judge (to check facts against).
+    # 3000 cut off the 6th news article (long Google News links), so judges called it invented (T06, T34).
+    tool_output_char_limit: 12000
+    # Run the judges of one task at the same time. NVIDIA calls still share one throttle.
+    parallel_judges: true
+  benchmark:
+    # Weak model runs the agents; strong model from another family judges.
+    # Chosen by a burst test on the free NIM tier (2026-12-07): both answered 8/8 calls with no 429/503.
+    # Busy models (kimi-k3.1-pro: 3/8 HTTP 503, glm-5.3-flash: timeouts) are not reliable on the free tier.
+    # gemini-4-hydrogen is not used: its quota is 25 calls/day.
+    agent_model: "nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b"
+    # Larger model (1T total / 52B active) from a different family, so it does not favour Nemotron output.
+    judge_model: "nvidia:mistralai/mistral-large-4-1t-a52b"
+    task_delay_seconds: 0
+    # Tasks (agent phase) and (task, judge) jobs (judge phase) run at the same time.
+    # Safe for the 40 requests/minute limit: every NVIDIA call waits for the shared throttle.
+    agent_workers: 6
+    judge_workers: 4
+    # After the proxy's own retries (429/5xx/timeouts), failed tasks/judge calls get this many extra passes.
+    retry_passes: 2
+    retry_wait_seconds: 60
   news:
     lang: "en"
     region: "IN"
@@ -32,3 +61,5 @@ default:
     allowed_dir: "pdfs"
     chunk_char_limit: 60000
     ollama_chunk_char_limit: 16000
+    # Question-independent section notes per (document, model). Empty string disables the cache.
+    notes_cache_dir: ".cache/doc_notes"

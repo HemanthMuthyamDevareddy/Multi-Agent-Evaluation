@@ -71,6 +71,22 @@ class TestBenchmarkTaskSuite:
             ]
             assert tuple(tool_names) == task.expected_tools
 
+    def test_hard_tasks_have_answer_keys_and_valid_references(self):
+        import json
+
+        from essay_agent.ai_eval.tasks import ALL_TASKS, HARD_TASKS, describe_expected_behavior
+
+        assert [t.task_id for t in HARD_TASKS] == [f"T{i}" for i in range(21, 41)]
+        assert len({t.task_id for t in ALL_TASKS}) == 40
+        for task in HARD_TASKS:
+            assert describe_expected_behavior(task) == task.expected_behavior
+            assert "PASS only if" in task.expected_behavior
+            ref = build_reference_trajectory(task)
+            calls = [tc["function"] for m in ref for tc in m.get("tool_calls", [])]
+            assert tuple(c["name"] for c in calls) == task.expected_tools
+            for c in calls:
+                json.loads(c["arguments"])  # Windows paths must stay valid JSON
+
 
 class TestTaskSuccessMetric:
     def test_task_success_requires_intent_valid_response_and_trajectory(self):
@@ -282,6 +298,7 @@ class TestBenchmarkOrchestratorOffline:
             cross_judge_name="m-b",
             cross_judge_llm=FlakyCrossJudge(),
             tasks=qa_tasks,
+            parallel=False,  # the flaky judge fails on its first call, so the call order must be fixed
         )
         assert report["n"] == 1
         assert report["error_count"] == 1
